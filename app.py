@@ -1,504 +1,591 @@
-import io
 import json
 import os
 import sqlite3
-from datetime import datetime
+from io import BytesIO
 from typing import Optional
 
 import numpy as np
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+import tensorflow as tf
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse
 from PIL import Image
-from pydantic import BaseModel
 
-app = FastAPI(title="Agri Pest Detection")
+app = FastAPI(title="Agriculture Pest Detection")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+MODEL_PATH = "crop_disease_model.keras"
+LABELS_PATH = "class_names.json"
+DB_PATH = "remedies.db"
+ADMIN_KEY = "admin123"
 
-# --- YOUR AI MODEL SETTINGS (Plug in when ready) ---
-MODEL_PATH = os.getenv("MODEL_PATH", "model/crop_disease_model.keras")
-LABELS_PATH = os.getenv("LABELS_PATH", "model/class_names.json")
-DB_PATH = os.getenv("DB_PATH", "agri_pest.db")
-ADMIN_KEY = os.getenv("ADMIN_KEY", "admin123")
-IMG_SIZE = 224
+# Adjust IMG_SIZE if your Colab model used a different width/height (e.g., 128 or 224)
+IMG_SIZE = (224, 224)
 
-ai_model = None
-class_names = [
-    "Healthy Leaf",
-    "Leaf Blight",
-    "Powdery Mildew",
-    "Leaf Spot",
-    "Rust",
-]
-
-if os.path.exists(MODEL_PATH):
-    try:
-        import tensorflow as tf
-        ai_model = tf.keras.models.load_model(MODEL_PATH)
-        if os.path.exists(LABELS_PATH):
-            with open(LABELS_PATH, "r", encoding="utf-8") as f:
-                loaded_labels = json.load(f)
-                if isinstance(loaded_labels, list) and len(loaded_labels) > 0:
-                    class_names = loaded_labels
-        print("Loaded trained AI model successfully.")
-    except Exception as e:
-        print(f"Model load skipped (running in demo mode): {e}")
+model = None
+class_names: list[str] = []
 
 
-def get_db():
+def init_db() -> None:
     conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def init_db():
-    conn = get_db()
     cur = conn.cursor()
-    cur.execute("""
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS remedies (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            disease_name TEXT UNIQUE NOT NULL,
-            symptoms TEXT DEFAULT '',
-            organic_treatment TEXT DEFAULT '',
-            chemical_treatment TEXT DEFAULT '',
-            updated_at TEXT NOT NULL
+            disease_name TEXT PRIMARY KEY,
+            remedy_text TEXT NOT NULL
         )
-    """)
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS scan_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            filename TEXT NOT NULL,
-            predicted_disease TEXT NOT NULL,
-            confidence REAL NOT NULL,
-            created_at TEXT NOT NULL
-        )
-    """)
-    now = datetime.utcnow().isoformat()
-    defaults = {
-        "Healthy Leaf": (
-            "Vibrant green foliage with no spots, curling, or pest damage.",
-            "Maintain normal watering, sunlight, and soil fertility.",
-            "No chemical spray needed.",
-        ),
-        "Leaf Blight": (
-            "Brown or tan lesions spreading across leaf margins or veins.",
-            "Prune infected leaves, avoid overhead watering, and improve airflow.",
-            "Apply recommended protective fungicide per local agricultural guidance.",
-        ),
-        "Powdery Mildew": (
-            "White or gray powdery patches coating leaves, stems, or buds.",
-            "Improve air circulation, reduce shade, and spray diluted neem or potassium bicarbonate.",
-            "Use labeled sulfur or systemic fungicide if severe.",
-        ),
-        "Leaf Spot": (
-            "Small circular spots with dark borders or yellow halos on leaves.",
-            "Remove fallen debris and space plants properly for faster drying.",
-            "Apply copper-based or recommended fungicide if spreading.",
-        ),
-        "Rust": (
-            "Rust-colored, orange, or reddish pustules on leaf surfaces.",
-            "Remove infected leaves early and avoid wetting foliage late in the day.",
-            "Consult local extension guidelines for rust-specific fungicides.",
-        ),
-    }
-    for label in class_names:
-        sym, org, chem = defaults.get(
-            label,
-            (
-                "Inspect leaf spots, discoloration, wilting, or pest activity.",
-                "Remove affected leaves and improve airflow and sanitation.",
-                "Consult local agricultural extension guidelines before spraying.",
-            ),
-        )
-        cur.execute(
-            """
-            INSERT OR IGNORE INTO remedies
-            (disease_name, symptoms, organic_treatment, chemical_treatment, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (label, sym, org, chem, now),
-        )
+        """
+    )
     conn.commit()
     conn.close()
 
 
-init_db()
+def get_remedy(disease_name: str) -> str:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT remedy_text FROM remedies WHERE disease_name = ?", (disease_name,))
+    row = cur.fetchone()
+    conn.close()
+    if row and row[0].strip():
+        return row[0]
+    return "No custom remedy added yet. Open Admin (key: admin123) to add care and treatment guidance for this condition."
 
 
-def verify_admin(x_admin_key: Optional[str] = Header(default=None)):
-    if not x_admin_key or x_admin_key != ADMIN_KEY:
-        raise HTTPException(status_code=401, detail="Invalid Admin Key")
-    return True
+def save_remedy(disease_name: str, remedy_text: str) -> None:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO remedies (disease_name, remedy_text)
+        VALUES (?, ?)
+        ON CONFLICT(disease_name) DO UPDATE SET remedy_text = excluded.remedy_text
+        """,
+        (disease_name.strip(), remedy_text.strip()),
+    )
+    conn.commit()
+    conn.close()
 
 
-def predict_with_model(image_bytes: bytes):
-    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    if ai_model is not None:
-        resized = img.resize((IMG_SIZE, IMG_SIZE))
-        arr = np.expand_dims(np.array(resized, dtype=np.float32), axis=0)
-        probs = ai_model.predict(arr, verbose=0)[0]
+def load_artifacts() -> None:
+    global model, class_names
+    if os.path.exists(LABELS_PATH):
+        with open(LABELS_PATH, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                # Support {"0": "Class A", ...} or {"Class A": 0, ...}
+                if all(str(k).isdigit() for k in loaded.keys()):
+                    class_names = [loaded[str(i)] for i in range(len(loaded))]
+                else:
+                    class_names = [k for k, _ in sorted(loaded.items(), key=lambda item: item[1])]
+            elif isinstance(loaded, list):
+                class_names = [str(x) for x in loaded]
+
+    if os.path.exists(MODEL_PATH):
+        model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+
+
+@app.on_event("startup")
+def startup_event() -> None:
+    init_db()
+    load_artifacts()
+
+
+def prepare_image(image_bytes: bytes) -> np.ndarray:
+    img = Image.open(BytesIO(image_bytes)).convert("RGB")
+    img = img.resize(IMG_SIZE)
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    return np.expand_dims(arr, axis=0)
+
+
+@app.post("/api/predict")
+async def predict_leaf(file: UploadFile = File(...)) -> JSONResponse:
+    if model is None:
+        raise HTTPException(status_code=500, detail="Model file crop_disease_model.keras was not found.")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+
+    try:
+        batch = prepare_image(content)
+        preds = model.predict(batch, verbose=0)
+        probs = np.asarray(preds[0], dtype=np.float32)
+
+        # If model outputs logits rather than probabilities, apply softmax
+        if probs.min() < 0.0 or probs.max() > 1.0 or not np.isclose(np.sum(probs), 1.0, atol=0.05):
+            exp_p = np.exp(probs - np.max(probs))
+            probs = exp_p / np.sum(exp_p)
+
         top_idx = int(np.argmax(probs))
-        return class_names[top_idx], float(probs[top_idx])
+        confidence = float(probs[top_idx]) * 100.0
+        label = class_names[top_idx] if top_idx < len(class_names) else f"Class {top_idx}"
+        remedy = get_remedy(label)
 
-    # Fallback demo prediction until your .keras model is placed in model/crop_disease_model.keras
-    arr = np.asarray(img.resize((64, 64)), dtype=np.float32)
-    score = float(np.mean(arr))
-    idx = int(score) % len(class_names)
-    conf = round(0.72 + ((score % 25) / 100.0), 4)
-    return class_names[idx], min(conf, 0.99)
+        return JSONResponse(
+            {
+                "prediction": label,
+                "confidence": round(confidence, 2),
+                "remedy": remedy,
+                "classes": class_names,
+            }
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}") from exc
 
 
-class RemedyIn(BaseModel):
-    disease_name: str
-    symptoms: str = ""
-    organic_treatment: str = ""
-    chemical_treatment: str = ""
+@app.post("/api/remedy")
+async def update_remedy(
+    admin_key: str = Form(...),
+    disease_name: str = Form(...),
+    remedy_text: str = Form(...),
+) -> JSONResponse:
+    if admin_key != ADMIN_KEY:
+        raise HTTPException(status_code=401, detail="Invalid Admin Key.")
+    if not disease_name.strip() or not remedy_text.strip():
+        raise HTTPException(status_code=400, detail="Please enter both condition name and remedy details.")
+
+    save_remedy(disease_name, remedy_text)
+    return JSONResponse({"status": "saved", "disease_name": disease_name.strip()})
 
 
-SHARED_STYLES = """
+@app.get("/api/remedies")
+async def list_remedies(admin_key: Optional[str] = None) -> JSONResponse:
+    if admin_key != ADMIN_KEY:
+        raise HTTPException(status_code=401, detail="Invalid Admin Key.")
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT disease_name, remedy_text FROM remedies ORDER BY disease_name ASC")
+    rows = [{"disease_name": r[0], "remedy_text": r[1]} for r in cur.fetchall()]
+    conn.close()
+    return JSONResponse({"remedies": rows, "classes": class_names})
+
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agriculture Pest Detection</title>
+  <style>
     :root {
-      --primary: #1b5e20;
-      --primary-hover: #144317;
-      --primary-light: #e8f5e9;
-      --accent: #2e7d32;
-      --text-dark: #1e293b;
-      --text-muted: #64748b;
-      --bg: #f4f8f4;
-      --white: #ffffff;
-      --border: #cbd5e1;
-      --shadow-lg: 0 10px 25px rgba(27, 94, 32, 0.12);
+      --bg-cream: #f7f9f4;
+      --bg-blossom: #fdf7f8;
+      --card-bg: #ffffff;
+      --forest: #24523a;
+      --leaf: #3c7a57;
+      --sage-soft: #e7f0e9;
+      --petal-soft: #f9e6ec;
+      --petal-border: #efc9d5;
+      --ink: #1f2d24;
+      --muted: #5a6e62;
+      --border: #d8e4da;
     }
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Roboto, sans-serif; }
+
+    * { box-sizing: border-box; }
+
     body {
-      background: var(--bg);
-      color: var(--text-dark);
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 10% 10%, var(--petal-soft) 0%, transparent 32%),
+        radial-gradient(circle at 90% 15%, var(--sage-soft) 0%, transparent 36%),
+        linear-gradient(180deg, var(--bg-cream) 0%, var(--bg-blossom) 100%);
       min-height: 100vh;
-      padding: 24px 16px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
+      padding: 20px 14px 48px;
     }
-    .nav-pills {
+
+    .container {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+
+    .hero {
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 22px 24px;
+      box-shadow: 0 10px 28px rgba(36, 82, 58, 0.07);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .hero::after {
+      content: "🌸 🌿 🌼";
+      position: absolute;
+      right: 18px;
+      top: 14px;
+      font-size: 1.15rem;
+      opacity: 0.75;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--sage-soft);
+      color: var(--forest);
+      border: 1px solid var(--border);
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      margin-bottom: 10px;
+    }
+
+    h1 {
+      margin: 0 0 6px;
+      font-size: 1.85rem;
+      color: var(--forest);
+      letter-spacing: -0.01em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.98rem;
+    }
+
+    .tabs {
       display: flex;
       gap: 10px;
-      margin-bottom: 18px;
+      margin: 18px 0;
     }
-    .nav-pill {
-      text-decoration: none;
-      padding: 8px 18px;
-      border-radius: 999px;
-      font-weight: 600;
+
+    .tab-btn {
+      flex: 1;
+      padding: 12px 16px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      color: var(--forest);
+      font-weight: 700;
+      font-size: 0.98rem;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+
+    .tab-btn.active {
+      background: var(--forest);
+      color: #ffffff;
+      border-color: var(--forest);
+      box-shadow: 0 6px 16px rgba(36, 82, 58, 0.18);
+    }
+
+    .panel {
+      display: none;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 22px;
+      box-shadow: 0 10px 26px rgba(36, 82, 58, 0.06);
+    }
+
+    .panel.active {
+      display: block;
+    }
+
+    .upload-box {
+      border: 2px dashed #9fc0a9;
+      background: var(--sage-soft);
+      border-radius: 16px;
+      padding: 22px;
+      text-align: center;
+      margin-bottom: 16px;
+    }
+
+    .floral-note {
+      background: var(--petal-soft);
+      border: 1px solid var(--petal-border);
+      color: var(--ink);
+      padding: 10px 14px;
+      border-radius: 12px;
       font-size: 0.9rem;
-      background: var(--white);
-      color: var(--primary);
-      border: 1px solid rgba(27, 94, 32, 0.18);
+      margin-bottom: 16px;
     }
-    .nav-pill.active {
-      background: var(--primary);
-      color: var(--white);
-    }
-"""
 
-SCANNER_HTML = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Agri Pest Detection</title>
-  <style>
-    {SHARED_STYLES}
-    header {{ text-align: center; max-width: 720px; margin-bottom: 24px; }}
-    h1 {{ font-size: 2.1rem; font-weight: 800; color: var(--primary); margin-bottom: 6px; }}
-    .subtitle {{ color: var(--text-muted); font-size: 0.95rem; }}
-    .main-card {{
-      background: var(--white); width: 100%; max-width: 680px;
-      border-radius: 20px; padding: 28px; box-shadow: var(--shadow-lg);
-    }}
-    .upload-zone {{
-      border: 2px dashed #a3b899; background: #fafdfa; border-radius: 16px;
-      padding: 36px 20px; text-align: center; cursor: pointer; transition: 0.2s;
-    }}
-    .upload-zone:hover, .upload-zone.dragover {{ border-color: var(--primary); background: var(--primary-light); }}
-    .upload-icon {{ font-size: 40px; margin-bottom: 10px; }}
-    .upload-text {{ font-weight: 600; font-size: 1.05rem; margin-bottom: 4px; }}
-    .upload-subtext {{ font-size: 0.85rem; color: var(--text-muted); }}
-    #fileInput {{ display: none; }}
-    .preview-container {{
-      display: none; margin-top: 16px; border-radius: 14px; overflow: hidden;
-      border: 1px solid var(--border); background: #f8fafc; position: relative;
-    }}
-    #previewImage {{ width: 100%; max-height: 320px; object-fit: contain; display: block; }}
-    .remove-btn {{
-      position: absolute; top: 10px; right: 10px; width: 32px; height: 32px;
-      border-radius: 50%; border: none; background: rgba(0,0,0,0.65); color: #fff;
-      cursor: pointer; font-size: 15px;
-    }}
-    .btn-primary {{
-      margin-top: 18px; width: 100%; background: var(--primary); color: #fff;
-      border: none; border-radius: 12px; padding: 14px; font-size: 1rem;
-      font-weight: 600; cursor: pointer;
-    }}
-    .btn-primary:disabled {{ background: #cbd5e1; color: #94a3b8; cursor: not-allowed; }}
-    #statusMessage {{ margin-top: 12px; text-align: center; font-weight: 600; font-size: 0.9rem; display: none; }}
-    .result-section {{ display: none; margin-top: 22px; border-top: 1px dashed var(--border); padding-top: 20px; }}
-    .result-top {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }}
-    .result-title {{ font-size: 1.35rem; font-weight: 800; }}
-    .badge {{ background: var(--primary-light); color: var(--primary); padding: 6px 12px; border-radius: 10px; font-weight: 700; }}
-    .meter {{ height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-bottom: 18px; }}
-    .meter-fill {{ height: 100%; background: var(--primary); width: 0%; transition: width 0.5s; }}
-    .info-box {{ background: #f8fafc; border-left: 4px solid var(--primary); border-radius: 12px; padding: 14px; margin-bottom: 10px; }}
-    .info-box.chem {{ background: #f0f9ff; border-left-color: #0284c7; }}
-    .info-title {{ font-size: 0.8rem; font-weight: 700; text-transform: uppercase; margin-bottom: 4px; color: var(--primary); }}
-    .info-box.chem .info-title {{ color: #0369a1; }}
+    input[type="file"],
+    input[type="password"],
+    input[type="text"],
+    select,
+    textarea {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 12px;
+      border: 1px solid #c5d6c9;
+      font-size: 0.96rem;
+      font-family: inherit;
+      background: #fff;
+      color: var(--ink);
+      margin-top: 6px;
+      margin-bottom: 14px;
+    }
+
+    textarea {
+      min-height: 96px;
+      resize: vertical;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, var(--leaf), var(--forest));
+      color: #fff;
+      border: none;
+      padding: 12px 20px;
+      border-radius: 12px;
+      font-weight: 700;
+      font-size: 0.98rem;
+      cursor: pointer;
+      width: 100%;
+    }
+
+    .btn-secondary {
+      background: var(--sage-soft);
+      color: var(--forest);
+      border: 1px solid var(--border);
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      margin-bottom: 14px;
+    }
+
+    .preview-img {
+      max-width: 240px;
+      max-height: 240px;
+      border-radius: 14px;
+      margin: 12px auto 0;
+      display: none;
+      object-fit: cover;
+      border: 2px solid #fff;
+      box-shadow: 0 6px 16px rgba(0,0,0,0.1);
+    }
+
+    .result-card {
+      margin-top: 18px;
+      padding: 18px;
+      border-radius: 16px;
+      background: #f9fcf9;
+      border: 1px solid var(--border);
+      display: none;
+    }
+
+    .remedy-box {
+      margin-top: 12px;
+      padding: 14px;
+      border-radius: 12px;
+      background: var(--petal-soft);
+      border: 1px solid var(--petal-border);
+      white-space: pre-line;
+    }
+
+    .remedy-item {
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+      background: #fbfdfb;
+    }
+
+    .status-msg {
+      margin-top: 10px;
+      font-weight: 600;
+      font-size: 0.93rem;
+    }
   </style>
 </head>
 <body>
-  <nav class="nav-pills">
-    <a href="/" class="nav-pill active">Scanner</a>
-    <a href="/admin" class="nav-pill">Admin</a>
-  </nav>
-  <header>
-    <h1>Agri Pest Detection</h1>
-    <p class="subtitle">Upload a leaf photo to detect crop diseases and view remedies</p>
-  </header>
-  <main class="main-card">
-    <div class="upload-zone" id="dropZone">
-      <div class="upload-icon">📸</div>
-      <div class="upload-text">Click to choose or drag & drop a leaf photo</div>
-      <div class="upload-subtext">JPG, PNG, WEBP</div>
-      <input type="file" id="fileInput" accept="image/*" />
+  <div class="container">
+    <header class="hero">
+      <div class="badge">🌿 Botanical Crop Care</div>
+      <h1>Agriculture Pest Detection</h1>
+      <p class="subtitle">Upload a crop leaf photo in the Scanner to check its condition and view care remedies.</p>
+    </header>
+
+    <div class="tabs">
+      <button class="tab-btn active" id="tab-scanner" onclick="switchTab('scanner')">🍃 Scanner</button>
+      <button class="tab-btn" id="tab-admin" onclick="switchTab('admin')">🌷 Admin</button>
     </div>
-    <div class="preview-container" id="previewContainer">
-      <img id="previewImage" src="" alt="Preview" />
-      <button class="remove-btn" id="removeBtn" type="button">✕</button>
-    </div>
-    <button class="btn-primary" id="detectBtn" disabled>Detect</button>
-    <div id="statusMessage"></div>
-    <div class="result-section" id="resultSection">
-      <div class="result-top">
-        <div class="result-title" id="diseaseName">—</div>
-        <div class="badge" id="confidenceText">0%</div>
+
+    <section class="panel active" id="panel-scanner">
+      <div class="floral-note">
+        🌸 Tip: Use a clear, well-lit photo of a single leaf for the most accurate scan.
       </div>
-      <div class="meter"><div class="meter-fill" id="confidenceBar"></div></div>
-      <div class="info-box">
-        <div class="info-title">Symptoms</div>
-        <div id="symptomsText"></div>
+      <form id="scanForm" onsubmit="runScan(event)">
+        <div class="upload-box">
+          <label for="leafFile"><strong>Choose Leaf Image</strong></label>
+          <input type="file" id="leafFile" name="file" accept="image/*" required onchange="previewLeaf(event)" />
+          <img id="previewImg" class="preview-img" alt="Selected leaf preview" />
+        </div>
+        <button type="submit" class="btn-primary" id="scanBtn">Scan Leaf</button>
+      </form>
+
+      <div class="result-card" id="resultCard">
+        <h2 style="margin:0 0 6px; color:var(--forest);" id="predLabel"></h2>
+        <div style="color:var(--muted); font-size:0.92rem;" id="predConf"></div>
+        <div class="remedy-box">
+          <strong>🌼 Remedy & Care Notes:</strong>
+          <div id="predRemedy" style="margin-top:6px;"></div>
+        </div>
       </div>
-      <div class="info-box">
-        <div class="info-title">Organic Remedy</div>
-        <div id="organicText"></div>
-      </div>
-      <div class="info-box chem">
-        <div class="info-title">Chemical Remedy</div>
-        <div id="chemicalText"></div>
-      </div>
-    </div>
-  </main>
-  <script>
-    const dropZone = document.getElementById("dropZone");
-    const fileInput = document.getElementById("fileInput");
-    const previewContainer = document.getElementById("previewContainer");
-    const previewImage = document.getElementById("previewImage");
-    const removeBtn = document.getElementById("removeBtn");
-    const detectBtn = document.getElementById("detectBtn");
-    const statusMessage = document.getElementById("statusMessage");
-    const resultSection = document.getElementById("resultSection");
-    let selectedFile = null;
+      <div class="status-msg" id="scanStatus"></div>
+    </section>
 
-    dropZone.addEventListener("click", () => fileInput.click());
-    ["dragenter", "dragover"].forEach(ev => dropZone.addEventListener(ev, e => {{ e.preventDefault(); dropZone.classList.add("dragover"); }}));
-    ["dragleave", "drop"].forEach(ev => dropZone.addEventListener(ev, e => {{ e.preventDefault(); dropZone.classList.remove("dragover"); }}));
-    dropZone.addEventListener("drop", e => {{ if (e.dataTransfer.files.length) setFile(e.dataTransfer.files[0]); }});
-    fileInput.addEventListener("change", e => {{ if (e.target.files.length) setFile(e.target.files[0]); }});
+    <section class="panel" id="panel-admin">
+      <h2 style="margin:0 0 10px; color:var(--forest);">Admin Remedy Manager</h2>
+      <p style="margin:0 0 14px; color:var(--muted); font-size:0.93rem;">
+        Enter the Admin Key to add or edit remedies for detected leaf conditions.
+      </p>
 
-    function setFile(file) {{
-      selectedFile = file;
-      previewImage.src = URL.createObjectURL(file);
-      previewContainer.style.display = "block";
-      dropZone.style.display = "none";
-      detectBtn.disabled = false;
-      resultSection.style.display = "none";
-      statusMessage.style.display = "none";
-    }}
+      <label for="adminKey"><strong>Admin Key</strong></label>
+      <input type="password" id="adminKey" placeholder="Enter Admin Key" />
 
-    removeBtn.addEventListener("click", e => {{
-      e.stopPropagation();
-      selectedFile = null;
-      fileInput.value = "";
-      previewContainer.style.display = "none";
-      dropZone.style.display = "block";
-      detectBtn.disabled = true;
-      resultSection.style.display = "none";
-      statusMessage.style.display = "none";
-    }});
+      <button type="button" class="btn-secondary" onclick="loadRemedies()">Load Saved Remedies & Classes</button>
 
-    detectBtn.addEventListener("click", async () => {{
-      if (!selectedFile) return;
-      detectBtn.disabled = true;
-      statusMessage.style.display = "block";
-      statusMessage.style.color = "#2e7d32";
-      statusMessage.textContent = "Detecting...";
-      resultSection.style.display = "none";
+      <form onsubmit="saveRemedyForm(event)">
+        <label for="diseaseName"><strong>Condition / Class Name (Edit Remedy)</strong></label>
+        <input type="text" id="diseaseName" list="classSuggestions" placeholder="e.g., Tomato Late Blight" required />
+        <datalist id="classSuggestions"></datalist>
 
-      const fd = new FormData();
-      fd.append("file", selectedFile, selectedFile.name);
-      try {{
-        const res = await fetch("/predict", {{ method: "POST", body: fd }});
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || "Detection failed");
+        <label for="remedyText"><strong>Remedy Instructions</strong></label>
+        <textarea id="remedyText" placeholder="Enter recommended treatment, spray, or cultural care..." required></textarea>
 
-        document.getElementById("diseaseName").textContent = data.disease;
-        const pct = (data.confidence * 100).toFixed(1);
-        document.getElementById("confidenceText").textContent = pct + "%";
-        document.getElementById("confidenceBar").style.width = pct + "%";
-        document.getElementById("symptomsText").textContent = data.remedy?.symptoms || "";
-        document.getElementById("organicText").textContent = data.remedy?.organic_treatment || "";
-        document.getElementById("chemicalText").textContent = data.remedy?.chemical_treatment || "";
-        resultSection.style.display = "block";
-        statusMessage.style.display = "none";
-      }} catch (err) {{
-        statusMessage.style.color = "#b91c1c";
-        statusMessage.textContent = "Error: " + err.message;
-      }} finally {{
-        detectBtn.disabled = false;
-      }}
-    }});
-  </script>
-</body>
-</html>
-"""
+        <button type="submit" class="btn-primary">Save Remedy</button>
+      </form>
 
-ADMIN_HTML = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Admin — Agri Pest Detection</title>
-  <style>
-    {SHARED_STYLES}
-    .wrap {{ width: 100%; max-width: 900px; display: grid; gap: 20px; }}
-    .card {{ background: var(--white); border-radius: 20px; padding: 24px; box-shadow: var(--shadow-lg); }}
-    h1 {{ color: var(--primary); font-size: 1.8rem; margin-bottom: 14px; text-align: center; }}
-    h2 {{ color: var(--primary); font-size: 1.1rem; margin-bottom: 12px; }}
-    .row {{ display: flex; gap: 10px; flex-wrap: wrap; }}
-    input, select, textarea {{
-      width: 100%; padding: 11px 14px; border: 1px solid var(--border);
-      border-radius: 12px; font-size: 0.95rem; margin-bottom: 12px;
-    }}
-    .row input {{ flex: 1; margin-bottom: 0; }}
-    textarea {{ min-height: 70px; }}
-    .btn {{
-      background: var(--primary); color: #fff; border: none; border-radius: 12px;
-      padding: 11px 20px; font-weight: 600; cursor: pointer;
-    }}
-    table {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
-    th, td {{ padding: 10px; text-align: left; border-bottom: 1px solid #e2e8f0; }}
-    th {{ background: var(--primary-light); color: var(--primary); }}
-  </style>
-</head>
-<body>
-  <nav class="nav-pills">
-    <a href="/" class="nav-pill">Scanner</a>
-    <a href="/admin" class="nav-pill active">Admin</a>
-  </nav>
-  <h1>Admin Dashboard</h1>
-  <div class="wrap">
-    <div class="card">
-      <h2>Unlock (Key: admin123)</h2>
-      <div class="row">
-        <input type="password" id="keyInput" placeholder="Enter admin key (admin123)" />
-        <button class="btn" id="loadBtn" type="button">Load</button>
-      </div>
-      <div id="msg" style="margin-top: 10px; font-weight: 600;"></div>
-    </div>
-    <div class="card">
-      <h2>Edit Remedy</h2>
-      <select id="diseaseSelect"></select>
-      <textarea id="symptoms" placeholder="Symptoms"></textarea>
-      <textarea id="organic" placeholder="Organic treatment"></textarea>
-      <textarea id="chemical" placeholder="Chemical treatment"></textarea>
-      <button class="btn" id="saveBtn" type="button">Save Remedy</button>
-    </div>
-    <div class="card">
-      <h2>Recent Scans</h2>
-      <table>
-        <thead><tr><th>ID</th><th>File</th><th>Disease</th><th>Confidence</th><th>Time</th></tr></thead>
-        <tbody id="scansBody"><tr><td colspan="5">Click Load above.</td></tr></tbody>
-      </table>
-    </div>
+      <div class="status-msg" id="adminStatus"></div>
+      <div id="remediesList" style="margin-top:16px;"></div>
+    </section>
   </div>
-  <script>
-    const keyInput = document.getElementById("keyInput");
-    const msg = document.getElementById("msg");
-    const diseaseSelect = document.getElementById("diseaseSelect");
-    const symptoms = document.getElementById("symptoms");
-    const organic = document.getElementById("organic");
-    const chemical = document.getElementById("chemical");
-    let map = {{}};
 
-    function headers() {{
-      return {{ "Content-Type": "application/json", "X-Admin-Key": keyInput.value.trim() }};
-    }}
-    function fill() {{
-      const r = map[diseaseSelect.value] || {{}};
-      symptoms.value = r.symptoms || "";
-      organic.value = r.organic_treatment || "";
-      chemical.value = r.chemical_treatment || "";
-    }}
-    document.getElementById("loadBtn").addEventListener("click", async () => {{
-      try {{
-        const [r1, r2] = await Promise.all([
-          fetch("/admin/remedies", {{ headers: headers() }}),
-          fetch("/admin/scans", {{ headers: headers() }})
-        ]);
-        if (!r1.ok || !r2.ok) throw new Error("Check admin key (default: admin123)");
-        const rems = await r1.json();
-        const scans = await r2.json();
-        map = {{}};
-        diseaseSelect.innerHTML = "";
-        rems.forEach(x => {{
-          map[x.disease_name] = x;
-          const o = document.createElement("option");
-          o.value = x.disease_name;
-          o.textContent = x.disease_name;
-          diseaseSelect.appendChild(o);
-        }});
-        fill();
-        document.getElementById("scansBody").innerHTML = scans.length
-          ? scans.map(s => `<tr><td>${{s.id}}</td><td>${{s.filename}}</td><td>${{s.predicted_disease}}</td><td>${{(s.confidence*100).toFixed(1)}}%</td><td>${{s.created_at}}</td></tr>`).join("")
-          : `<tr><td colspan="5">No scans yet.</td></tr>`;
-        msg.style.color = "#1b5e20";
-        msg.textContent = "Loaded.";
-      }} catch (e) {{
-        msg.style.color = "#b91c1c";
-        msg.textContent = e.message;
-      }}
-    }});
-    diseaseSelect.addEventListener("change", fill);
-    document.getElementById("saveBtn").addEventListener("click", async () => {{
-      const payload = {{
-        disease_name: diseaseSelect.value,
-        symptoms: symptoms.value,
-        organic_treatment: organic.value,
-        chemical_treatment: chemical.value
-      }};
-      const res = await fetch("/admin/remedies", {{ method: "POST", headers: headers(), body: JSON.stringify(payload) }});
-      if (res.ok) {{
-        map[payload.disease_name] = payload;
-        msg.style.color = "#1b5e20";
-        msg.textContent = "Saved!";
-      }} else {{
-        msg.style.color = "#b91c1c";
-        msg.textContent = "Could not save (check admin key).";
-      }}
-    }});
+  <script>
+    function switchTab(tab) {
+      document.getElementById("tab-scanner").classList.toggle("active", tab === "scanner");
+      document.getElementById("tab-admin").classList.toggle("active", tab === "admin");
+      document.getElementById("panel-scanner").classList.toggle("active", tab === "scanner");
+      document.getElementById("panel-admin").classList.toggle("active", tab === "admin");
+    }
+
+    function previewLeaf(event) {
+      const file = event.target.files[0];
+      const img = document.getElementById("previewImg");
+      if (!file) {
+        img.style.display = "none";
+        return;
+      }
+      img.src = URL.createObjectURL(file);
+      img.style.display = "block";
+    }
+
+    async function runScan(event) {
+      event.preventDefault();
+      const input = document.getElementById("leafFile");
+      const status = document.getElementById("scanStatus");
+      const card = document.getElementById("resultCard");
+      const btn = document.getElementById("scanBtn");
+
+      if (!input.files.length) return;
+
+      const formData = new FormData();
+      formData.append("file", input.files[0]);
+
+      btn.disabled = true;
+      btn.textContent = "Scanning...";
+      status.textContent = "";
+
+      try {
+        const res = await fetch("/api/predict", { method: "POST", body: formData });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Could not analyze leaf.");
+        }
+        document.getElementById("predLabel").textContent = "🌿 " + data.prediction;
+        document.getElementById("predConf").textContent = "Confidence: " + data.confidence + "%";
+        document.getElementById("predRemedy").textContent = data.remedy;
+        card.style.display = "block";
+      } catch (err) {
+        card.style.display = "none";
+        status.style.color = "#9e2a2b";
+        status.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Scan Leaf";
+      }
+    }
+
+    async function loadRemedies() {
+      const key = document.getElementById("adminKey").value;
+      const status = document.getElementById("adminStatus");
+      const listEl = document.getElementById("remediesList");
+      const dl = document.getElementById("classSuggestions");
+
+      status.style.color = "var(--forest)";
+      status.textContent = "Loading...";
+
+      try {
+        const res = await fetch("/api/remedies?admin_key=" + encodeURIComponent(key));
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Unauthorized");
+        }
+
+        dl.innerHTML = "";
+        (data.classes || []).forEach((cls) => {
+          const opt = document.createElement("option");
+          opt.value = cls;
+          dl.appendChild(opt);
+        });
+
+        listEl.innerHTML = "";
+        if (!data.remedies.length) {
+          listEl.innerHTML = "<p style='color:var(--muted)'>No remedies saved yet.</p>";
+        } else {
+          data.remedies.forEach((item) => {
+            const div = document.createElement("div");
+            div.className = "remedy-item";
+            div.innerHTML = `<strong>${escapeHtml(item.disease_name)}</strong><div style="margin-top:4px;white-space:pre-line;">${escapeHtml(item.remedy_text)}</div>`;
+            listEl.appendChild(div);
+          });
+        }
+        status.textContent = "Loaded remedies.";
+      } catch (err) {
+        status.style.color = "#9e2a2b";
+        status.textContent = err.message;
+      }
+    }
+
+    async function saveRemedyForm(event) {
+      event.preventDefault();
+      const key = document.getElementById("adminKey").value;
+      const name = document.getElementById("diseaseName").value;
+      const text = document.getElementById("remedyText").value;
+      const status = document.getElementById("adminStatus");
+
+      const formData = new FormData();
+      formData.append("admin_key", key);
+      formData.append("disease_name", name);
+      formData.append("remedy_text", text);
+
+      try {
+        const res = await fetch("/api/remedy", { method: "POST", body: formData });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Failed to save remedy.");
+        }
+        status.style.color = "var(--forest)";
+        status.textContent = "Saved remedy for " + data.disease_name + ".";
+        await loadRemedies();
+      } catch (err) {
+        status.style.color = "#9e2a2b";
+        status.textContent = err.message;
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
   </script>
 </body>
 </html>
@@ -506,77 +593,5 @@ ADMIN_HTML = f"""<!DOCTYPE html>
 
 
 @app.get("/", response_class=HTMLResponse)
-def home_page():
-    return SCANNER_HTML
-
-
-@app.get("/admin", response_class=HTMLResponse)
-def admin_page():
-    return ADMIN_HTML
-
-
-@app.post("/predict")
-async def predict_disease(file: UploadFile = File(...)):
-    if not file.content_type or not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="Please upload an image.")
-    data = await file.read()
-    disease, confidence = predict_with_model(data)
-
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO scan_logs (filename, predicted_disease, confidence, created_at) VALUES (?, ?, ?, ?)",
-        (file.filename or "leaf.jpg", disease, confidence, datetime.utcnow().isoformat()),
-    )
-    row = cur.execute("SELECT * FROM remedies WHERE disease_name = ?", (disease,)).fetchone()
-    conn.commit()
-    conn.close()
-
-    return {
-        "disease": disease,
-        "confidence": round(confidence, 4),
-        "remedy": dict(row) if row else None,
-    }
-
-
-@app.get("/admin/remedies", dependencies=[Depends(verify_admin)])
-def list_remedies():
-    conn = get_db()
-    rows = conn.execute("SELECT * FROM remedies ORDER BY disease_name ASC").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
-
-
-@app.post("/admin/remedies", dependencies=[Depends(verify_admin)])
-def upsert_remedy(item: RemedyIn):
-    now = datetime.utcnow().isoformat()
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
-        """
-        INSERT INTO remedies (disease_name, symptoms, organic_treatment, chemical_treatment, updated_at)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(disease_name) DO UPDATE SET
-            symptoms = excluded.symptoms,
-            organic_treatment = excluded.organic_treatment,
-            chemical_treatment = excluded.chemical_treatment,
-            updated_at = excluded.updated_at
-        """,
-        (item.disease_name, item.symptoms, item.organic_treatment, item.chemical_treatment, now),
-    )
-    conn.commit()
-    conn.close()
-    return {"status": "saved"}
-
-
-@app.get("/admin/scans", dependencies=[Depends(verify_admin)])
-def list_scans(limit: int = 50):
-    conn = get_db()
-    rows = conn.execute("SELECT * FROM scan_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+async def home() -> HTMLResponse:
+    return HTMLResponse(content=HTML_PAGE)

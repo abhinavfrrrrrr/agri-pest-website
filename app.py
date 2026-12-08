@@ -1,4 +1,3 @@
-from contextlib import asynccontextmanager
 import json
 import os
 from io import BytesIO
@@ -9,9 +8,12 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
 from PIL import Image
 
+app = FastAPI(title="Agriculture Pest Detection")
+
 MODEL_PATH = "crop_disease_model.keras"
 LABELS_PATH = "class_names.json"
 CONFIDENCE_THRESHOLD = 0.60
+
 IMG_SIZE = (224, 224)
 
 model = None
@@ -26,34 +28,26 @@ def format_label(raw_label: str) -> str:
 
 def load_artifacts() -> None:
   global model, class_names
-  loaded_names: list[str] = []
   if os.path.exists(LABELS_PATH):
     with open(LABELS_PATH, "r", encoding="utf-8") as f:
       loaded = json.load(f)
       if isinstance(loaded, dict):
         if all(str(k).isdigit() for k in loaded.keys()):
-          loaded_names = [loaded[str(i)] for i in range(len(loaded))]
+          class_names = [loaded[str(i)] for i in range(len(loaded))]
         else:
-          loaded_names = [
+          class_names = [
               k for k, _ in sorted(loaded.items(), key=lambda item: item[1])
           ]
       elif isinstance(loaded, list):
-        loaded_names = [str(x) for x in loaded]
-  class_names = loaded_names
+        class_names = [str(x) for x in loaded]
 
   if os.path.exists(MODEL_PATH):
     model = tf.keras.models.load_model(MODEL_PATH, compile=False)
-  else:
-    model = None
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
+@app.on_event("startup")
+def startup_event() -> None:
   load_artifacts()
-  yield
-
-
-app = FastAPI(title="Agriculture Pest Detection", lifespan=lifespan)
 
 
 def prepare_image(image_bytes: bytes) -> np.ndarray:
@@ -88,8 +82,7 @@ async def predict_leaf(file: UploadFile = File(...)) -> JSONResponse:
       exp_p = np.exp(probs - np.max(probs))
       probs = exp_p / np.sum(exp_p)
 
-    num_top = min(3, len(probs))
-    top_indices = np.argsort(probs)[::-1][:num_top]
+    top_indices = np.argsort(probs)[::-1][:3]
     top_3 = [
         {
             "label": format_label(
@@ -124,8 +117,6 @@ async def predict_leaf(file: UploadFile = File(...)) -> JSONResponse:
         "warning": warning,
         "needs_retake": needs_retake,
     })
-  except HTTPException:
-    raise
   except Exception as exc:
     raise HTTPException(
         status_code=500, detail=f"Prediction failed: {exc}"

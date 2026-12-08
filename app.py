@@ -16,8 +16,8 @@ MODEL_PATH = "crop_disease_model.keras"
 LABELS_PATH = "class_names.json"
 DB_PATH = "remedies.db"
 ADMIN_KEY = "admin123"
+CONFIDENCE_THRESHOLD = 0.60
 
-# Adjust IMG_SIZE if your Colab model used a different width/height (e.g., 128 or 224)
 IMG_SIZE = (224, 224)
 
 model = None
@@ -25,111 +25,148 @@ class_names: list[str] = []
 
 
 def init_db() -> None:
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(
-        """
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute("""
         CREATE TABLE IF NOT EXISTS remedies (
             disease_name TEXT PRIMARY KEY,
             remedy_text TEXT NOT NULL
         )
-        """
-    )
-    conn.commit()
-    conn.close()
+        """)
+  conn.commit()
+  conn.close()
 
 
 def get_remedy(disease_name: str) -> str:
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("SELECT remedy_text FROM remedies WHERE disease_name = ?", (disease_name,))
-    row = cur.fetchone()
-    conn.close()
-    if row and row[0].strip():
-        return row[0]
-    return "No custom remedy added yet. Open Admin (key: admin123) to add care and treatment guidance for this condition."
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      "SELECT remedy_text FROM remedies WHERE disease_name = ?", (disease_name,)
+  )
+  row = cur.fetchone()
+  conn.close()
+  if row and row[0].strip():
+    return row[0]
+  return (
+      "No custom remedy added yet. Open Admin (key: admin123) to add care and"
+      " treatment guidance for this condition."
+  )
 
 
 def save_remedy(disease_name: str, remedy_text: str) -> None:
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(
-        """
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      """
         INSERT INTO remedies (disease_name, remedy_text)
         VALUES (?, ?)
         ON CONFLICT(disease_name) DO UPDATE SET remedy_text = excluded.remedy_text
         """,
-        (disease_name.strip(), remedy_text.strip()),
-    )
-    conn.commit()
-    conn.close()
+      (disease_name.strip(), remedy_text.strip()),
+  )
+  conn.commit()
+  conn.close()
 
 
 def load_artifacts() -> None:
-    global model, class_names
-    if os.path.exists(LABELS_PATH):
-        with open(LABELS_PATH, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
-            if isinstance(loaded, dict):
-                # Support {"0": "Class A", ...} or {"Class A": 0, ...}
-                if all(str(k).isdigit() for k in loaded.keys()):
-                    class_names = [loaded[str(i)] for i in range(len(loaded))]
-                else:
-                    class_names = [k for k, _ in sorted(loaded.items(), key=lambda item: item[1])]
-            elif isinstance(loaded, list):
-                class_names = [str(x) for x in loaded]
+  global model, class_names
+  if os.path.exists(LABELS_PATH):
+    with open(LABELS_PATH, "r", encoding="utf-8") as f:
+      loaded = json.load(f)
+      if isinstance(loaded, dict):
+        if all(str(k).isdigit() for k in loaded.keys()):
+          class_names = [loaded[str(i)] for i in range(len(loaded))]
+        else:
+          class_names = [
+              k for k, _ in sorted(loaded.items(), key=lambda item: item[1])
+          ]
+      elif isinstance(loaded, list):
+        class_names = [str(x) for x in loaded]
 
-    if os.path.exists(MODEL_PATH):
-        model = tf.keras.models.load_model(MODEL_PATH, compile=False)
+  if os.path.exists(MODEL_PATH):
+    model = tf.keras.models.load_model(MODEL_PATH, compile=False)
 
 
 @app.on_event("startup")
 def startup_event() -> None:
-    init_db()
-    load_artifacts()
+  init_db()
+  load_artifacts()
 
 
 def prepare_image(image_bytes: bytes) -> np.ndarray:
-    img = Image.open(BytesIO(image_bytes)).convert("RGB")
-    img = img.resize(IMG_SIZE)
-    arr = np.asarray(img, dtype=np.float32) / 255.0
-    return np.expand_dims(arr, axis=0)
+  img = Image.open(BytesIO(image_bytes)).convert("RGB")
+  img = img.resize(IMG_SIZE)
+  # Keep values in [0, 255]; the model's first layer already rescales by 1/255
+  arr = np.asarray(img, dtype=np.float32)
+  return np.expand_dims(arr, axis=0)
 
 
 @app.post("/api/predict")
 async def predict_leaf(file: UploadFile = File(...)) -> JSONResponse:
-    if model is None:
-        raise HTTPException(status_code=500, detail="Model file crop_disease_model.keras was not found.")
+  if model is None:
+    raise HTTPException(
+        status_code=500, detail="Model file crop_disease_model.keras was not found."
+    )
 
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+  content = await file.read()
+  if not content:
+    raise HTTPException(status_code=400, detail="Uploaded image is empty.")
 
-    try:
-        batch = prepare_image(content)
-        preds = model.predict(batch, verbose=0)
-        probs = np.asarray(preds[0], dtype=np.float32)
+  try:
+    batch = prepare_image(content)
+    preds = model.predict(batch, verbose=0)
+    probs = np.asarray(preds[0], dtype=np.float32)
 
-        # If model outputs logits rather than probabilities, apply softmax
-        if probs.min() < 0.0 or probs.max() > 1.0 or not np.isclose(np.sum(probs), 1.0, atol=0.05):
-            exp_p = np.exp(probs - np.max(probs))
-            probs = exp_p / np.sum(exp_p)
+    if (
+        probs.min() < 0.0
+        or probs.max() > 1.0
+        or not np.isclose(np.sum(probs), 1.0, atol=0.05)
+    ):
+      exp_p = np.exp(probs - np.max(probs))
+      probs = exp_p / np.sum(exp_p)
 
-        top_idx = int(np.argmax(probs))
-        confidence = float(probs[top_idx]) * 100.0
-        label = class_names[top_idx] if top_idx < len(class_names) else f"Class {top_idx}"
-        remedy = get_remedy(label)
+    top_indices = np.argsort(probs)[::-1][:3]
+    top_3 = [
+        {
+            "label": (
+                class_names[int(i)]
+                if int(i) < len(class_names)
+                else f"Class {int(i)}"
+            ),
+            "confidence": round(float(probs[int(i)]) * 100.0, 2),
+        }
+        for i in top_indices
+    ]
 
-        return JSONResponse(
-            {
-                "prediction": label,
-                "confidence": round(confidence, 2),
-                "remedy": remedy,
-                "classes": class_names,
-            }
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Prediction failed: {exc}") from exc
+    best = top_3[0]
+    label = best["label"]
+    confidence = best["confidence"]
+    remedy = get_remedy(label)
+
+    is_background = "background" in label.lower()
+    is_low_conf = (confidence / 100.0) < CONFIDENCE_THRESHOLD
+    needs_retake = bool(is_background or is_low_conf)
+
+    warning = (
+        "Low confidence or background detected—try taking a closer photo of"
+        " just the affected leaf in bright, even light."
+        if needs_retake
+        else ""
+    )
+
+    return JSONResponse({
+        "prediction": label,
+        "confidence": confidence,
+        "top_3": top_3,
+        "warning": warning,
+        "needs_retake": needs_retake,
+        "remedy": remedy,
+        "classes": class_names,
+    })
+  except Exception as exc:
+    raise HTTPException(
+        status_code=500, detail=f"Prediction failed: {exc}"
+    ) from exc
 
 
 @app.post("/api/remedy")
@@ -138,25 +175,29 @@ async def update_remedy(
     disease_name: str = Form(...),
     remedy_text: str = Form(...),
 ) -> JSONResponse:
-    if admin_key != ADMIN_KEY:
-        raise HTTPException(status_code=401, detail="Invalid Admin Key.")
-    if not disease_name.strip() or not remedy_text.strip():
-        raise HTTPException(status_code=400, detail="Please enter both condition name and remedy details.")
+  if admin_key != ADMIN_KEY:
+    raise HTTPException(status_code=401, detail="Invalid Admin Key.")
+  if not disease_name.strip() or not remedy_text.strip():
+    raise HTTPException(
+        status_code=400, detail="Please enter both condition name and remedy details."
+    )
 
-    save_remedy(disease_name, remedy_text)
-    return JSONResponse({"status": "saved", "disease_name": disease_name.strip()})
+  save_remedy(disease_name, remedy_text)
+  return JSONResponse({"status": "saved", "disease_name": disease_name.strip()})
 
 
 @app.get("/api/remedies")
 async def list_remedies(admin_key: Optional[str] = None) -> JSONResponse:
-    if admin_key != ADMIN_KEY:
-        raise HTTPException(status_code=401, detail="Invalid Admin Key.")
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("SELECT disease_name, remedy_text FROM remedies ORDER BY disease_name ASC")
-    rows = [{"disease_name": r[0], "remedy_text": r[1]} for r in cur.fetchall()]
-    conn.close()
-    return JSONResponse({"remedies": rows, "classes": class_names})
+  if admin_key != ADMIN_KEY:
+    raise HTTPException(status_code=401, detail="Invalid Admin Key.")
+  conn = sqlite3.connect(DB_PATH)
+  cur = conn.cursor()
+  cur.execute(
+      "SELECT disease_name, remedy_text FROM remedies ORDER BY disease_name ASC"
+  )
+  rows = [{"disease_name": r[0], "remedy_text": r[1]} for r in cur.fetchall()]
+  conn.close()
+  return JSONResponse({"remedies": rows, "classes": class_names})
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -180,7 +221,7 @@ HTML_PAGE = """<!DOCTYPE html>
       --border: #d8e4da;
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
 
     body {
       margin: 0;
@@ -368,6 +409,30 @@ HTML_PAGE = """<!DOCTYPE html>
       display: none;
     }
 
+    .warning-box {
+      margin-top: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: #fff4e5;
+      border: 1px solid #f0c27b;
+      color: #7a4900;
+      font-size: 0.9rem;
+      display: none;
+    }
+
+    .top3-box {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--sage-soft);
+      font-size: 0.92rem;
+    }
+
+    .top3-box ul {
+      margin: 6px 0 0;
+      padding-left: 20px;
+    }
+
     .remedy-box {
       margin-top: 12px;
       padding: 14px;
@@ -421,6 +486,11 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="result-card" id="resultCard">
         <h2 style="margin:0 0 6px; color:var(--forest);" id="predLabel"></h2>
         <div style="color:var(--muted); font-size:0.92rem;" id="predConf"></div>
+        <div class="warning-box" id="predWarning"></div>
+        <div class="top3-box">
+          <strong>Top 3 Matches:</strong>
+          <ul id="top3List"></ul>
+        </div>
         <div class="remedy-box">
           <strong>🌼 Remedy & Care Notes:</strong>
           <div id="predRemedy" style="margin-top:6px;"></div>
@@ -499,6 +569,23 @@ HTML_PAGE = """<!DOCTYPE html>
         }
         document.getElementById("predLabel").textContent = "🌿 " + data.prediction;
         document.getElementById("predConf").textContent = "Confidence: " + data.confidence + "%";
+
+        const warnEl = document.getElementById("predWarning");
+        if (data.warning) {
+          warnEl.textContent = data.warning;
+          warnEl.style.display = "block";
+        } else {
+          warnEl.style.display = "none";
+        }
+
+        const top3El = document.getElementById("top3List");
+        top3El.innerHTML = "";
+        (data.top_3 || []).forEach((item) => {
+          const li = document.createElement("li");
+          li.textContent = `${item.label} (${item.confidence}%)`;
+          top3El.appendChild(li);
+        });
+
         document.getElementById("predRemedy").textContent = data.remedy;
         card.style.display = "block";
       } catch (err) {
@@ -594,4 +681,4 @@ HTML_PAGE = """<!DOCTYPE html>
 
 @app.get("/", response_class=HTMLResponse)
 async def home() -> HTMLResponse:
-    return HTMLResponse(content=HTML_PAGE)
+  return HTMLResponse(content=HTML_PAGE)
